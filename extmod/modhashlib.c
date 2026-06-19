@@ -32,14 +32,17 @@
 #if MICROPY_PY_HASHLIB
 
 #if MICROPY_SSL_MBEDTLS
-#include "mbedtls/version.h"
+// mbedtls 4.x (ESP-IDF 6.0) removed the legacy low-level digest modules
+// (mbedtls/sha256.h, sha1.h, md5.h); the public crypto API is now PSA Crypto.
+// hashlib's mbedtls backend therefore uses the PSA hash API (psa_hash_*). See
+// docs/spec/micropython_extra_features_spec_v1.md (E3a). The per-algorithm
+// bodies below collapse to thin wrappers over the shared PSA helpers.
+#include "psa/crypto.h"
 #endif
 
 #if MICROPY_PY_HASHLIB_SHA256
 
-#if MICROPY_SSL_MBEDTLS
-#include "mbedtls/sha256.h"
-#else
+#if !MICROPY_SSL_MBEDTLS
 #include "lib/crypto-algorithms/sha256.h"
 #endif
 
@@ -49,11 +52,6 @@
 
 #if MICROPY_SSL_AXTLS
 #include "lib/axtls/crypto/crypto.h"
-#endif
-
-#if MICROPY_SSL_MBEDTLS
-#include "mbedtls/md5.h"
-#include "mbedtls/sha1.h"
 #endif
 
 #endif
@@ -70,46 +68,63 @@ static void hashlib_ensure_not_final(mp_obj_hash_t *self) {
     }
 }
 
+#if MICROPY_SSL_MBEDTLS
+// Shared PSA hash backend (mbedtls 4.x): o->state holds one psa_hash_operation_t.
+// All three digests (sha256/sha1/md5) differ only by the PSA algorithm and the
+// output size, so make_new/update/digest are shared and the per-type bodies are
+// thin wrappers. psa_crypto_init() is idempotent, so calling it per make_new is
+// cheap and removes any ordering dependency on a global init.
+static mp_obj_t hashlib_psa_update(mp_obj_t self_in, mp_obj_t arg) {
+    mp_obj_hash_t *self = MP_OBJ_TO_PTR(self_in);
+    hashlib_ensure_not_final(self);
+    mp_buffer_info_t bufinfo;
+    mp_get_buffer_raise(arg, &bufinfo, MP_BUFFER_READ);
+    (void)psa_hash_update((psa_hash_operation_t *)self->state, bufinfo.buf, bufinfo.len);
+    return mp_const_none;
+}
+
+static mp_obj_t hashlib_psa_make_new(const mp_obj_type_t *type, psa_algorithm_t alg,
+    size_t n_args, size_t n_kw, const mp_obj_t *args) {
+    mp_arg_check_num(n_args, n_kw, 0, 1, false);
+    mp_obj_hash_t *o = mp_obj_malloc_var(mp_obj_hash_t, state, char, sizeof(psa_hash_operation_t), type);
+    o->final = false;
+    (void)psa_crypto_init();
+    psa_hash_operation_t *op = (psa_hash_operation_t *)&o->state;
+    *op = (psa_hash_operation_t)PSA_HASH_OPERATION_INIT;
+    (void)psa_hash_setup(op, alg);
+    if (n_args == 1) {
+        hashlib_psa_update(MP_OBJ_FROM_PTR(o), args[0]);
+    }
+    return MP_OBJ_FROM_PTR(o);
+}
+
+static mp_obj_t hashlib_psa_digest(mp_obj_t self_in, size_t size) {
+    mp_obj_hash_t *self = MP_OBJ_TO_PTR(self_in);
+    hashlib_ensure_not_final(self);
+    self->final = true;
+    vstr_t vstr;
+    vstr_init_len(&vstr, size);
+    size_t outlen;
+    (void)psa_hash_finish((psa_hash_operation_t *)&self->state, (uint8_t *)vstr.buf, size, &outlen);
+    return mp_obj_new_bytes_from_vstr(&vstr);
+}
+#endif
+
 #if MICROPY_PY_HASHLIB_SHA256
 static mp_obj_t hashlib_sha256_update(mp_obj_t self_in, mp_obj_t arg);
 
 #if MICROPY_SSL_MBEDTLS
 
-#if MBEDTLS_VERSION_NUMBER < 0x02070000 || MBEDTLS_VERSION_NUMBER >= 0x03000000
-#define mbedtls_sha256_starts_ret mbedtls_sha256_starts
-#define mbedtls_sha256_update_ret mbedtls_sha256_update
-#define mbedtls_sha256_finish_ret mbedtls_sha256_finish
-#endif
-
 static mp_obj_t hashlib_sha256_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, const mp_obj_t *args) {
-    mp_arg_check_num(n_args, n_kw, 0, 1, false);
-    mp_obj_hash_t *o = mp_obj_malloc_var(mp_obj_hash_t, state, char, sizeof(mbedtls_sha256_context), type);
-    o->final = false;
-    mbedtls_sha256_init((mbedtls_sha256_context *)&o->state);
-    mbedtls_sha256_starts_ret((mbedtls_sha256_context *)&o->state, 0);
-    if (n_args == 1) {
-        hashlib_sha256_update(MP_OBJ_FROM_PTR(o), args[0]);
-    }
-    return MP_OBJ_FROM_PTR(o);
+    return hashlib_psa_make_new(type, PSA_ALG_SHA_256, n_args, n_kw, args);
 }
 
 static mp_obj_t hashlib_sha256_update(mp_obj_t self_in, mp_obj_t arg) {
-    mp_obj_hash_t *self = MP_OBJ_TO_PTR(self_in);
-    hashlib_ensure_not_final(self);
-    mp_buffer_info_t bufinfo;
-    mp_get_buffer_raise(arg, &bufinfo, MP_BUFFER_READ);
-    mbedtls_sha256_update_ret((mbedtls_sha256_context *)&self->state, bufinfo.buf, bufinfo.len);
-    return mp_const_none;
+    return hashlib_psa_update(self_in, arg);
 }
 
 static mp_obj_t hashlib_sha256_digest(mp_obj_t self_in) {
-    mp_obj_hash_t *self = MP_OBJ_TO_PTR(self_in);
-    hashlib_ensure_not_final(self);
-    self->final = true;
-    vstr_t vstr;
-    vstr_init_len(&vstr, 32);
-    mbedtls_sha256_finish_ret((mbedtls_sha256_context *)&self->state, (unsigned char *)vstr.buf);
-    return mp_obj_new_bytes_from_vstr(&vstr);
+    return hashlib_psa_digest(self_in, 32);
 }
 
 #else
@@ -203,42 +218,16 @@ static mp_obj_t hashlib_sha1_digest(mp_obj_t self_in) {
 
 #if MICROPY_SSL_MBEDTLS
 
-#if MBEDTLS_VERSION_NUMBER < 0x02070000 || MBEDTLS_VERSION_NUMBER >= 0x03000000
-#define mbedtls_sha1_starts_ret mbedtls_sha1_starts
-#define mbedtls_sha1_update_ret mbedtls_sha1_update
-#define mbedtls_sha1_finish_ret mbedtls_sha1_finish
-#endif
-
 static mp_obj_t hashlib_sha1_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, const mp_obj_t *args) {
-    mp_arg_check_num(n_args, n_kw, 0, 1, false);
-    mp_obj_hash_t *o = mp_obj_malloc_var(mp_obj_hash_t, state, char, sizeof(mbedtls_sha1_context), type);
-    o->final = false;
-    mbedtls_sha1_init((mbedtls_sha1_context *)o->state);
-    mbedtls_sha1_starts_ret((mbedtls_sha1_context *)o->state);
-    if (n_args == 1) {
-        hashlib_sha1_update(MP_OBJ_FROM_PTR(o), args[0]);
-    }
-    return MP_OBJ_FROM_PTR(o);
+    return hashlib_psa_make_new(type, PSA_ALG_SHA_1, n_args, n_kw, args);
 }
 
 static mp_obj_t hashlib_sha1_update(mp_obj_t self_in, mp_obj_t arg) {
-    mp_obj_hash_t *self = MP_OBJ_TO_PTR(self_in);
-    hashlib_ensure_not_final(self);
-    mp_buffer_info_t bufinfo;
-    mp_get_buffer_raise(arg, &bufinfo, MP_BUFFER_READ);
-    mbedtls_sha1_update_ret((mbedtls_sha1_context *)self->state, bufinfo.buf, bufinfo.len);
-    return mp_const_none;
+    return hashlib_psa_update(self_in, arg);
 }
 
 static mp_obj_t hashlib_sha1_digest(mp_obj_t self_in) {
-    mp_obj_hash_t *self = MP_OBJ_TO_PTR(self_in);
-    hashlib_ensure_not_final(self);
-    self->final = true;
-    vstr_t vstr;
-    vstr_init_len(&vstr, 20);
-    mbedtls_sha1_finish_ret((mbedtls_sha1_context *)self->state, (byte *)vstr.buf);
-    mbedtls_sha1_free((mbedtls_sha1_context *)self->state);
-    return mp_obj_new_bytes_from_vstr(&vstr);
+    return hashlib_psa_digest(self_in, 20);
 }
 #endif
 
@@ -297,42 +286,16 @@ static mp_obj_t hashlib_md5_digest(mp_obj_t self_in) {
 
 #if MICROPY_SSL_MBEDTLS
 
-#if MBEDTLS_VERSION_NUMBER < 0x02070000 || MBEDTLS_VERSION_NUMBER >= 0x03000000
-#define mbedtls_md5_starts_ret mbedtls_md5_starts
-#define mbedtls_md5_update_ret mbedtls_md5_update
-#define mbedtls_md5_finish_ret mbedtls_md5_finish
-#endif
-
 static mp_obj_t hashlib_md5_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, const mp_obj_t *args) {
-    mp_arg_check_num(n_args, n_kw, 0, 1, false);
-    mp_obj_hash_t *o = mp_obj_malloc_var(mp_obj_hash_t, state, char, sizeof(mbedtls_md5_context), type);
-    o->final = false;
-    mbedtls_md5_init((mbedtls_md5_context *)o->state);
-    mbedtls_md5_starts_ret((mbedtls_md5_context *)o->state);
-    if (n_args == 1) {
-        hashlib_md5_update(MP_OBJ_FROM_PTR(o), args[0]);
-    }
-    return MP_OBJ_FROM_PTR(o);
+    return hashlib_psa_make_new(type, PSA_ALG_MD5, n_args, n_kw, args);
 }
 
 static mp_obj_t hashlib_md5_update(mp_obj_t self_in, mp_obj_t arg) {
-    mp_obj_hash_t *self = MP_OBJ_TO_PTR(self_in);
-    hashlib_ensure_not_final(self);
-    mp_buffer_info_t bufinfo;
-    mp_get_buffer_raise(arg, &bufinfo, MP_BUFFER_READ);
-    mbedtls_md5_update_ret((mbedtls_md5_context *)self->state, bufinfo.buf, bufinfo.len);
-    return mp_const_none;
+    return hashlib_psa_update(self_in, arg);
 }
 
 static mp_obj_t hashlib_md5_digest(mp_obj_t self_in) {
-    mp_obj_hash_t *self = MP_OBJ_TO_PTR(self_in);
-    hashlib_ensure_not_final(self);
-    self->final = true;
-    vstr_t vstr;
-    vstr_init_len(&vstr, 16);
-    mbedtls_md5_finish_ret((mbedtls_md5_context *)self->state, (byte *)vstr.buf);
-    mbedtls_md5_free((mbedtls_md5_context *)self->state);
-    return mp_obj_new_bytes_from_vstr(&vstr);
+    return hashlib_psa_digest(self_in, 16);
 }
 #endif // MICROPY_SSL_MBEDTLS
 
