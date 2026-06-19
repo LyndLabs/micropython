@@ -39,7 +39,7 @@
 #define fsync _commit
 #else
 #if MICROPY_PY_SELECT
-#include <poll.h>
+#include <sys/poll.h>
 #endif
 #endif
 
